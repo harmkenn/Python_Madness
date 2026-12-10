@@ -2,7 +2,7 @@ from dash import Input, Output, dcc, html
 import plotly.express as px
 from .common import simulate_ensemble, table
 
-def layout(page_id, title, default_year=2025, simulation=False, ridge=False):
+def layout(page_id, title, default_year=2026, simulation=False, ridge=False):
     if ridge:
         year_marks = {year: str(year) for year in range(2008, 2027, 2)}
         year_marks[2026] = "2026"

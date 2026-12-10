@@ -19,7 +19,7 @@ def register_callbacks(app):
         for variation in range(16):
             scores = []
             for i in range(min(int(runs or 1), 20)):
-                for year in [y for y in range(2008, 2026) if y != 2020]:
+                for year in [y for y in range(2008, 2027) if y != 2020]:
                     try:
                         result, _, _ = simulate_ensemble(year, variation, seed=i + 7)
                         scores.append(result.ESPN_Score.sum())

@@ -1,6 +1,8 @@
 import numpy as np
 from dash import Input, Output, dcc, html
-from sklearn.linear_model import LinearRegression
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from .common import csv, table
 
 TITLE = "Back Predict"
@@ -22,8 +24,8 @@ def register_callbacks(app):
         features = numeric.drop(columns=[c for c in ["AFScore", "AUScore"] if c in numeric], errors="ignore")
         train_x, test_x = features[features.Year != year], features[features.Year == year]
         train_y = numeric[numeric.Year != year]
-        model_f = LinearRegression().fit(train_x, train_y.AFScore)
-        model_u = LinearRegression().fit(train_x, train_y.AUScore)
+        model_f = make_pipeline(StandardScaler(), Ridge(alpha=10.0)).fit(train_x, train_y.AFScore)
+        model_u = make_pipeline(StandardScaler(), Ridge(alpha=10.0)).fit(train_x, train_y.AUScore)
         result["PFScore"], result["PUScore"] = model_f.predict(test_x), model_u.predict(test_x)
         result["Actual Winner"] = np.where(result.AFScore >= result.AUScore, result.AFTeam, result.AUTeam)
         result["Predicted Winner"] = np.where(result.PFScore >= result.PUScore, result.AFTeam, result.AUTeam)

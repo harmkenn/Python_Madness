@@ -5,7 +5,7 @@ import pandas as pd
 import plotly.express as px
 from dash import dash_table, dcc, html
 from sklearn.ensemble import GradientBoostingRegressor, VotingRegressor
-from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -71,29 +71,35 @@ def stats_pair(all_stats, year, favored, underdog):
 def simulate_ensemble(year, variation=0, progressive=False, seed=42, ensemble=True, ridge_alpha=None):
     games = csv("step05g_FUStats.csv")
     stats = csv("step05f_AllStats.csv")
-    games = games[(games.Year <= 2025) & (games.Game >= 1)].drop_duplicates(["Year", "Game"]).copy()
+    games = games[(games.Year <= 2026) & (games.Game >= 1)].drop_duplicates(["Year", "Game"]).copy()
     games["PFSeed"], games["PUSeed"] = games.AFSeed, games.AUSeed
     games["PFTeam"], games["PUTeam"] = games.AFTeam, games.AUTeam
     games["PFScore"], games["PUScore"] = games.AFScore, games.AUScore
     games["Actual_Winner"] = np.where(games.AFScore >= games.AUScore, games.AFTeam, games.AUTeam)
     games["seed_diff"] = abs(games.PFSeed - games.PUSeed)
     games["higher_seed"] = np.minimum(games.PFSeed, games.PUSeed)
-    train = games[games.Year != year].select_dtypes(exclude="object")
+    # Keep backtests chronological: a prediction can only learn from seasons
+    # that were completed before the selected tournament.
+    train = games[games.Year < year].select_dtypes(exclude="object")
     drop = ["PFScore", "PUScore", "Year", "Round", "Game", "AFSeed", "AUSeed", "AFScore", "AUScore", "Fti", "Uti"]
     drop += [c for c in train if "Unnamed" in c or "Record" in c or "Team.1" in c]
     X = train.drop(columns=[c for c in set(drop) if c in train])
     if X.empty or len(train) < 10:
         raise ValueError("Not enough historical games are available to train the prediction model.")
-    # The original model predicts both team scores with an LR/GBM voting ensemble.
-    if ridge_alpha is not None:
-        model_f = make_pipeline(StandardScaler(), Ridge(alpha=float(ridge_alpha))).fit(X, train.PFScore)
-        model_u = make_pipeline(StandardScaler(), Ridge(alpha=float(ridge_alpha))).fit(X, train.PUScore)
-    elif ensemble:
-        model_f = VotingRegressor([("lr", LinearRegression()), ("gbm", GradientBoostingRegressor(n_estimators=100, random_state=42))]).fit(X, train.PFScore)
-        model_u = VotingRegressor([("lr", LinearRegression()), ("gbm", GradientBoostingRegressor(n_estimators=100, random_state=42))]).fit(X, train.PUScore)
+    # Predict both team scores with Ridge regression or a Ridge/GBM voting ensemble.
+    alpha = 10.0 if ridge_alpha is None else float(ridge_alpha)
+    if ensemble and ridge_alpha is None:
+        model_f = VotingRegressor([
+            ("ridge", make_pipeline(StandardScaler(), Ridge(alpha=alpha))),
+            ("gbm", GradientBoostingRegressor(n_estimators=100, random_state=42)),
+        ]).fit(X, train.PFScore)
+        model_u = VotingRegressor([
+            ("ridge", make_pipeline(StandardScaler(), Ridge(alpha=alpha))),
+            ("gbm", GradientBoostingRegressor(n_estimators=100, random_state=42)),
+        ]).fit(X, train.PUScore)
     else:
-        model_f = LinearRegression().fit(X, train.PFScore)
-        model_u = LinearRegression().fit(X, train.PUScore)
+        model_f = make_pipeline(StandardScaler(), Ridge(alpha=alpha)).fit(X, train.PFScore)
+        model_u = make_pipeline(StandardScaler(), Ridge(alpha=alpha)).fit(X, train.PUScore)
     features = list(X.columns)
     actual = games[games.Year == year].set_index("Game").Actual_Winner.to_dict()
     first = games[(games.Year == year) & (games.Round == 1)].sort_values("Game")
