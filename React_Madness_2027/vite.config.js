@@ -112,11 +112,12 @@ function reactMadnessApiPlugin() {
       try {
         const body = await readJsonBody(req);
         const year = Number(body.year);
-        const kind = body.kind === "Advanced" ? "Advanced" : "Basic";
+        const kind = body.kind === "OppAdvanced" ? "OppAdvanced" : "Advanced";
         if (!Number.isInteger(year) || year < 1990 || year > 2035) {
           return sendJson(res, 400, { error: "Invalid season year." });
         }
-        const slug = kind === "Advanced" ? "advanced-school-stats" : "school-stats";
+        const slug =
+          kind === "OppAdvanced" ? "advanced-opponent-stats" : "advanced-school-stats";
         const targetUrl = `https://www.sports-reference.com/cbb/seasons/men/${year}-${slug}.html`;
 
         const controller = new AbortController();
@@ -166,18 +167,18 @@ function reactMadnessApiPlugin() {
 
         for (const entry of entries) {
           if (!entry.isFile()) continue;
-          const match = entry.name.match(/^(\d{4})(Basic|Advanced)\.csv$/i);
+          const match = entry.name.match(/^(\d{4})(Advanced|OppAdvanced)\.csv$/i);
           if (!match) continue;
           const yr = Number(match[1]);
-          const kind = match[2].toLowerCase() === "advanced" ? "advancedCsv" : "basicCsv";
+          const key = match[2].toLowerCase() === "oppadvanced" ? "oppAdvancedCsv" : "advancedCsv";
           if (!byYear.has(yr)) byYear.set(yr, { year: yr });
-          byYear.get(yr)[kind] = await fs.readFile(path.join(DATA_DIR, entry.name), "utf-8");
+          byYear.get(yr)[key] = await fs.readFile(path.join(DATA_DIR, entry.name), "utf-8");
         }
 
         if (byYear.size === 0) {
           return sendJson(res, 400, {
             ok: false,
-            error: "No YYYYBasic.csv or YYYYAdvanced.csv files were found in the data folder.",
+            error: "No YYYYAdvanced.csv or YYYYOppAdvanced.csv files were found in the data folder.",
           });
         }
 

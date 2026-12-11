@@ -7,23 +7,22 @@ const COLUMN_PRESETS = {
     label: "Overview",
     cols: [
       "Year", "School", "Made_NCAA", "G", "W", "L", "W-L%",
-      "SRS", "SOS", "Tm.", "Opp.", "Pace", "ORtg", "eFG%", "TS%",
+      "SRS", "SOS", "Tm.", "Opp.", "Pace", "ORtg", "DRtg", "NetRtg", "eFG%", "Opp_eFG%", "TS%",
     ],
   },
   basic: {
-    label: "Basic (Per Game)",
+    label: "Offense",
     cols: [
-      "Year", "School", "Made_NCAA", "G", "W", "L", "Tm.", "Opp.", "MP",
-      "FG", "FGA", "FG%", "3P", "3PA", "3P%", "FT", "FTA", "FT%",
-      "ORB", "TRB", "AST", "STL", "BLK", "TOV", "PF",
+      "Year", "School", "Made_NCAA", "G", "W", "L", "Tm.", "Pace", "ORtg",
+      "eFG%", "TS%", "FTr", "3PAr", "TOV%", "ORB%", "TRB%", "AST%", "FT/FGA",
     ],
   },
   advanced: {
-    label: "Advanced",
+    label: "Defense",
     cols: [
-      "Year", "School", "Made_NCAA", "G", "W", "L", "SRS", "SOS",
-      "Pace", "ORtg", "FTr", "3PAr", "TS%", "TRB%", "AST%", "STL%",
-      "BLK%", "eFG%", "TOV%", "ORB%", "FT/FGA",
+      "Year", "School", "Made_NCAA", "G", "W", "L", "Opp.", "Pace", "DRtg", "NetRtg",
+      "Opp_eFG%", "Opp_TS%", "Opp_FTr", "Opp_3PAr", "Opp_TOV%", "Opp_ORB%", "Opp_TRB%",
+      "Opp_AST%", "STL%", "BLK%", "Opp_FT/FGA",
     ],
   },
   all: {

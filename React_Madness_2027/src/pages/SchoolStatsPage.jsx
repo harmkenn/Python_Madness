@@ -9,7 +9,8 @@ import {
 const YEARS = Array.from({ length: 20 }, (_, i) => 2027 - i); // 2027 down to 2008
 
 function srUrl(year, kind) {
-  const slug = kind === "Advanced" ? "advanced-school-stats" : "school-stats";
+  const slug =
+    kind === "OppAdvanced" ? "advanced-opponent-stats" : "advanced-school-stats";
   return `https://www.sports-reference.com/cbb/seasons/men/${year}-${slug}.html`;
 }
 
@@ -19,16 +20,17 @@ function formatBytes(bytes) {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
-export default function App() {
-  const [year, setYear] = useState(2025);
+export default function SchoolStatsPage() {
+  const [year, setYear] = useState(2026);
   const [extractNcaa, setExtractNcaa] = useState(true);
-  const [pasteKind, setPasteKind] = useState("Basic");
+  const [autoSave, setAutoSave] = useState(true);
+  const [pasteKind, setPasteKind] = useState("OppAdvanced");
   const [pasteText, setPasteText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState(null); // { tone: 'info'|'success'|'warn'|'error', text: string }
+  const [status, setStatus] = useState(null);
   const [dataFiles, setDataFiles] = useState([]);
   const [dataDir, setDataDir] = useState("React_Madness_2027/data");
-  const [datasets, setDatasets] = useState({}); // key: "2025Basic.csv" -> { filename, year, kind, columns, rows, ncaaCount, source }
+  const [datasets, setDatasets] = useState({});
   const [activeKey, setActiveKey] = useState("");
   const [search, setSearch] = useState("");
   const [yearFilter, setYearFilter] = useState("ALL");
@@ -45,7 +47,7 @@ export default function App() {
         if (json.dataDir) setDataDir(json.dataDir);
       }
     } catch {
-      // Running outside Vite dev server (e.g., static preview); downloads still work.
+      // Running outside Vite dev server; downloads still work.
     }
   }
 
@@ -67,7 +69,11 @@ export default function App() {
     setActiveKey(filename);
     setYearFilter("ALL");
     setSortConfig({
-      col: parsed.columns.includes("Year") ? "Year" : parsed.columns.includes("Rk") ? "Rk" : parsed.columns[0],
+      col: parsed.columns.includes("Year")
+        ? "Year"
+        : parsed.columns.includes("Rk")
+          ? "Rk"
+          : parsed.columns[0],
       dir: parsed.columns.includes("Year") ? "desc" : "asc",
     });
   }
@@ -87,9 +93,16 @@ export default function App() {
     return json;
   }
 
+  function stepYear(delta) {
+    setYear((prev) => Math.min(2027, Math.max(2008, prev + delta)));
+  }
+
   async function handleFetch(kinds) {
     setBusy(true);
-    setStatus({ tone: "info", text: `Requesting ${year} ${kinds.join(" & ")} from Sports-Reference...` });
+    setStatus({
+      tone: "info",
+      text: `Requesting ${year} ${kinds.join(" & ")} from Sports-Reference...`,
+    });
     const warnings = [];
     const saved = [];
 
@@ -97,7 +110,10 @@ export default function App() {
       for (let i = 0; i < kinds.length; i += 1) {
         const kind = kinds[i];
         if (i > 0) {
-          setStatus({ tone: "info", text: "Waiting 3 seconds to respect Sports-Reference rate limits..." });
+          setStatus({
+            tone: "info",
+            text: "Waiting 3 seconds to respect Sports-Reference rate limits...",
+          });
           await new Promise((resolve) => setTimeout(resolve, 3000));
         }
 
@@ -123,7 +139,10 @@ export default function App() {
       if (saved.length > 0 && warnings.length === 0) {
         setStatus({ tone: "success", text: `Saved ${saved.join(" and ")} into the data folder.` });
       } else if (saved.length > 0) {
-        setStatus({ tone: "warn", text: `Saved ${saved.join(", ")}. Issue: ${warnings.join(" | ")}` });
+        setStatus({
+          tone: "warn",
+          text: `Saved ${saved.join(", ")}. Issue: ${warnings.join(" | ")}`,
+        });
       } else {
         setStatus({ tone: "warn", text: warnings.join(" | ") });
       }
@@ -134,7 +153,7 @@ export default function App() {
     }
   }
 
-  async function handleImportFiles(fileList) {
+  async function handleImportFiles(fileList, forcedKind = null) {
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
 
@@ -148,16 +167,21 @@ export default function App() {
           const text = await file.text();
           const guessed = inferMetaFromFilename(file.name);
           const targetYear = guessed.year || year;
-          const preferredKind = guessed.kind || pasteKind;
-          const parsed = parseInputAuto(text, preferredKind, { extractNcaa });
-          const finalKind = parsed.kind || preferredKind;
+          const targetKind = forcedKind || guessed.kind || pasteKind;
+          const parsed = parseInputAuto(text, targetKind, { extractNcaa });
+          const finalKind = forcedKind || parsed.kind || targetKind;
           const filename = `${targetYear}${finalKind}.csv`;
           storeDataset(filename, parsed, {
             year: targetYear,
             kind: finalKind,
             source: `Imported ${file.name}`,
           });
-          loaded.push(`${filename} (${parsed.rows.length} teams)`);
+          if (autoSave) {
+            await saveCsvToDataFolder(filename, parsed.columns, parsed.rows);
+            loaded.push(`${filename} (${parsed.rows.length} teams, saved)`);
+          } else {
+            loaded.push(`${filename} (${parsed.rows.length} teams)`);
+          }
         } catch (err) {
           errors.push(`${file.name}: ${err.message}`);
         }
@@ -166,10 +190,15 @@ export default function App() {
       if (loaded.length && !errors.length) {
         setStatus({
           tone: "success",
-          text: `Parsed ${loaded.join(", ")}. Review below and click "Save to data/" to write the cleaned CSV.`,
+          text: autoSave
+            ? `Cleaned and saved ${loaded.join(", ")} to data/.`
+            : `Parsed ${loaded.join(", ")}. Review below and click "Save to data/".`,
         });
       } else if (loaded.length) {
-        setStatus({ tone: "warn", text: `Parsed ${loaded.join(", ")}. Errors: ${errors.join(" | ")}` });
+        setStatus({
+          tone: "warn",
+          text: `Processed ${loaded.join(", ")}. Errors: ${errors.join(" | ")}`,
+        });
       } else {
         setStatus({ tone: "error", text: errors.join(" | ") });
       }
@@ -178,26 +207,41 @@ export default function App() {
     }
   }
 
-  function handleParsePaste() {
+  async function handleParsePaste() {
     if (!pasteText.trim()) {
-      setStatus({ tone: "warn", text: "Paste a Sports-Reference CSV export or page HTML first." });
+      setStatus({
+        tone: "warn",
+        text: "Paste a Sports-Reference CSV export or page HTML first.",
+      });
       return;
     }
+    setBusy(true);
     try {
       const parsed = parseInputAuto(pasteText, pasteKind, { extractNcaa });
-      const finalKind = parsed.kind || pasteKind;
+      const finalKind = pasteKind;
       const filename = `${year}${finalKind}.csv`;
       storeDataset(filename, parsed, {
         year,
         kind: finalKind,
         source: "Pasted text",
       });
-      setStatus({
-        tone: "success",
-        text: `Parsed ${parsed.rows.length} teams for ${filename}. Click "Save to data/" to store it.`,
-      });
+      if (autoSave) {
+        await saveCsvToDataFolder(filename, parsed.columns, parsed.rows);
+        setPasteText("");
+        setStatus({
+          tone: "success",
+          text: `Cleaned and saved ${filename} (${parsed.rows.length} teams) to data/.`,
+        });
+      } else {
+        setStatus({
+          tone: "success",
+          text: `Parsed ${parsed.rows.length} teams for ${filename}. Click "Save to data/" to store it.`,
+        });
+      }
     } catch (err) {
       setStatus({ tone: "error", text: err.message });
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -210,8 +254,8 @@ export default function App() {
       const guessed = inferMetaFromFilename(filename);
 
       let parsed;
-      if (/^\d{4}(Basic|Advanced)\.csv$/i.test(filename)) {
-        parsed = parseInputAuto(json.content, guessed.kind || "Basic", { extractNcaa });
+      if (/^\d{4}(Basic|Advanced|OppAdvanced)\.csv$/i.test(filename)) {
+        parsed = parseInputAuto(json.content, guessed.kind || "Advanced", { extractNcaa });
       } else {
         const matrix = parseCsvMatrix(json.content);
         if (matrix.length < 2) throw new Error(`${filename} is empty.`);
@@ -221,9 +265,12 @@ export default function App() {
           columns.forEach((col, i) => {
             const val = String(r[i] ?? "").trim();
             const num = Number(val);
-            rec[col] = val !== "" && !Number.isNaN(num) && !["School", "AFTeam", "AUTeam", "Region"].includes(col)
-              ? num
-              : val;
+            rec[col] =
+              val !== "" &&
+              !Number.isNaN(num) &&
+              !["School", "AFTeam", "AUTeam", "Region"].includes(col)
+                ? num
+                : val;
           });
           return rec;
         });
@@ -253,8 +300,8 @@ export default function App() {
     setStatus({
       tone: "info",
       text: includeHistory
-        ? "Combining all seasons of Basic + Advanced stats with FUHistory.csv..."
-        : "Combining all seasons of Basic + Advanced stats into one dataset...",
+        ? "Combining all Advanced + OppAdvanced seasons with FUHistory.csv..."
+        : "Combining all Advanced + OppAdvanced seasons into AllSchoolStats.csv...",
     });
     try {
       const resp = await fetch("/api/combine", {
@@ -330,13 +377,18 @@ export default function App() {
 
   const activeDataset = datasets[activeKey] || null;
 
-  const detectedSeasonYears = useMemo(() => {
-    const yrs = new Set();
+  const seasonCoverage = useMemo(() => {
+    const map = new Map();
     for (const f of dataFiles) {
-      const m = f.name.match(/^(\d{4})(Basic|Advanced)\.csv$/i);
-      if (m) yrs.add(Number(m[1]));
+      const m = f.name.match(/^(\d{4})(Advanced|OppAdvanced)\.csv$/i);
+      if (!m) continue;
+      const yr = Number(m[1]);
+      if (!map.has(yr)) map.set(yr, { year: yr, adv: false, opp: false });
+      const entry = map.get(yr);
+      if (m[2].toLowerCase() === "oppadvanced") entry.opp = true;
+      else entry.adv = true;
     }
-    return Array.from(yrs).sort((a, b) => a - b);
+    return Array.from(map.values()).sort((a, b) => b.year - a.year);
   }, [dataFiles]);
 
   const hasHistoryFile = useMemo(
@@ -346,7 +398,9 @@ export default function App() {
 
   const availablePreviewYears = useMemo(() => {
     if (!activeDataset || !activeDataset.columns.includes("Year")) return [];
-    const yrs = new Set(activeDataset.rows.map((r) => r.Year).filter((v) => v !== "" && v !== undefined));
+    const yrs = new Set(
+      activeDataset.rows.map((r) => r.Year).filter((v) => v !== "" && v !== undefined)
+    );
     return Array.from(yrs).sort((a, b) => Number(b) - Number(a));
   }, [activeDataset]);
 
@@ -365,7 +419,10 @@ export default function App() {
           String(r.AUTeam || "").toLowerCase().includes(q)
       );
     }
-    if (ncaaOnly && (activeDataset.columns.includes("Made_NCAA") || activeDataset.columns.includes("School"))) {
+    if (
+      ncaaOnly &&
+      (activeDataset.columns.includes("Made_NCAA") || activeDataset.columns.includes("School"))
+    ) {
       rows = rows.filter((r) => r.Made_NCAA === 1 || /\s+NCAA$/.test(String(r.School || "")));
     }
     if (sortConfig.col) {
@@ -399,25 +456,47 @@ export default function App() {
       <header className="hero">
         <div>
           <p className="eyebrow">React Madness 2027</p>
-          <h1>Sports-Reference School Stats Collector</h1>
+          <h1>Advanced School &amp; Opponent Stats Collector</h1>
           <p className="subtitle">
-            Fetch or import Basic &amp; Advanced college basketball stats, clean repeated headers and
-            duplicate W/L columns, and save directly to <code>data/</code>.
+            Collect <strong>Advanced School Stats</strong> (offense) and{" "}
+            <strong>Advanced Opponent Stats</strong> (defense → <code>DRtg</code> &amp;{" "}
+            <code>Opp_*</code>), then combine all seasons into <code>AllSchoolStats.csv</code> with
+            per-game PPG and <code>NetRtg</code>.
           </p>
         </div>
         <div className="year-box">
           <label htmlFor="season-year">Season</label>
-          <select
-            id="season-year"
-            value={year}
-            onChange={(e) => setYear(Number(e.target.value))}
-          >
-            {YEARS.map((y) => (
-              <option key={y} value={y}>
-                {y} ({y - 1}-{String(y).slice(-2)})
-              </option>
-            ))}
-          </select>
+          <div className="year-step-row">
+            <button
+              type="button"
+              className="btn-step"
+              disabled={year <= 2008}
+              onClick={() => stepYear(-1)}
+              title="Previous season"
+            >
+              ‹
+            </button>
+            <select
+              id="season-year"
+              value={year}
+              onChange={(e) => setYear(Number(e.target.value))}
+            >
+              {YEARS.map((y) => (
+                <option key={y} value={y}>
+                  {y} ({y - 1}-{String(y).slice(-2)})
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn-step"
+              disabled={year >= 2027}
+              onClick={() => stepYear(1)}
+              title="Next season"
+            >
+              ›
+            </button>
+          </div>
           <label className="checkbox">
             <input
               type="checkbox"
@@ -426,6 +505,14 @@ export default function App() {
             />
             <span>Extract Made_NCAA &amp; strip &ldquo;NCAA&rdquo;</span>
           </label>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={autoSave}
+              onChange={(e) => setAutoSave(e.target.checked)}
+            />
+            <span>Auto-save to data/ on import or paste</span>
+          </label>
         </div>
       </header>
 
@@ -433,74 +520,87 @@ export default function App() {
 
       <section className="grid">
         <div className="card">
-          <h2>1. Direct Fetch (Sports-Reference)</h2>
+          <h2>1. Open or Fetch ({year} Advanced Pair)</h2>
           <p className="muted">
-            Tries a standard HTTP fetch via the local Vite dev server (with a 3s pause between Basic
-            and Advanced). If Sports-Reference serves a Cloudflare 403 challenge, use Step 2 below.
+            Open both Sports-Reference pages in your browser (or try a direct HTTP fetch). Opponent{" "}
+            <code>ORtg</code> is automatically renamed to <code>DRtg</code> and opponent rates are
+            prefixed <code>Opp_*</code>.
           </p>
+          <div className="links-cards">
+            <a className="sr-link-card" href={srUrl(year, "Advanced")} target="_blank" rel="noreferrer">
+              <strong>{year} Advanced School Stats ↗</strong>
+              <span>Offense · saves as {year}Advanced.csv</span>
+            </a>
+            <a className="sr-link-card" href={srUrl(year, "OppAdvanced")} target="_blank" rel="noreferrer">
+              <strong>{year} Advanced Opponent Stats ↗</strong>
+              <span>Defense (DRtg, Opp_*) · saves as {year}OppAdvanced.csv</span>
+            </a>
+          </div>
           <div className="button-row">
             <button
               className="btn btn-primary"
               disabled={busy}
-              onClick={() => handleFetch(["Basic", "Advanced"])}
+              onClick={() => handleFetch(["Advanced", "OppAdvanced"])}
             >
-              Fetch {year} Basic &amp; Advanced
+              Try Fetch Both ({year})
             </button>
-            <button
-              className="btn"
-              disabled={busy}
-              onClick={() => handleFetch(["Basic"])}
-            >
-              Fetch {year} Basic
-            </button>
-            <button
-              className="btn"
-              disabled={busy}
-              onClick={() => handleFetch(["Advanced"])}
-            >
+            <button className="btn" disabled={busy} onClick={() => handleFetch(["Advanced"])}>
               Fetch {year} Advanced
             </button>
-          </div>
-          <div className="links-row">
-            <span>Open in your browser:</span>
-            <a href={srUrl(year, "Basic")} target="_blank" rel="noreferrer">
-              {year} Basic Stats ↗
-            </a>
-            <a href={srUrl(year, "Advanced")} target="_blank" rel="noreferrer">
-              {year} Advanced Stats ↗
-            </a>
+            <button className="btn" disabled={busy} onClick={() => handleFetch(["OppAdvanced"])}>
+              Fetch {year} OppAdvanced
+            </button>
           </div>
         </div>
 
         <div className="card">
           <h2>2. Import Browser Export (HTML or CSV)</h2>
           <p className="muted">
-            Save the page in your browser (<code>Ctrl+S</code>) or use{" "}
-            <strong>Share &amp; Export → Get table as CSV</strong>, then drop files or paste here.
+            Use <strong>Share &amp; Export → Get table as CSV</strong> or save the page (
+            <code>Ctrl+S</code>), then drop into the matching slot or paste below.
           </p>
-          <label className="dropzone">
-            <input
-              type="file"
-              accept=".csv,.html,.htm,.txt"
-              multiple
-              onChange={(e) => handleImportFiles(e.target.files)}
-            />
-            <span>Choose or drop {year}Basic / {year}Advanced (.csv or .html)</span>
-          </label>
+          <div className="dropzone-pair">
+            <label className="dropzone">
+              <input
+                type="file"
+                accept=".csv,.html,.htm,.txt"
+                multiple
+                onChange={(e) => {
+                  handleImportFiles(e.target.files, "Advanced");
+                  e.target.value = "";
+                }}
+              />
+              <strong>Import {year}Advanced</strong>
+              <span className="muted small">Offense (.csv or .html)</span>
+            </label>
+            <label className="dropzone dropzone-opp">
+              <input
+                type="file"
+                accept=".csv,.html,.htm,.txt"
+                multiple
+                onChange={(e) => {
+                  handleImportFiles(e.target.files, "OppAdvanced");
+                  e.target.value = "";
+                }}
+              />
+              <strong>Import {year}OppAdvanced</strong>
+              <span className="muted small">Defense (.csv or .html)</span>
+            </label>
+          </div>
           <div className="paste-controls">
             <select value={pasteKind} onChange={(e) => setPasteKind(e.target.value)}>
-              <option value="Basic">Basic ({year}Basic.csv)</option>
               <option value="Advanced">Advanced ({year}Advanced.csv)</option>
+              <option value="OppAdvanced">OppAdvanced ({year}OppAdvanced.csv)</option>
             </select>
-            <button className="btn" disabled={busy} onClick={handleParsePaste}>
-              Parse Pasted Data
+            <button className="btn btn-primary" disabled={busy} onClick={handleParsePaste}>
+              {autoSave ? `Parse & Save ${year}${pasteKind}.csv` : "Parse Pasted Data"}
             </button>
           </div>
           <textarea
             rows={4}
             value={pasteText}
             onChange={(e) => setPasteText(e.target.value)}
-            placeholder="Or paste Sports-Reference CSV text or HTML here..."
+            placeholder={`Paste Sports-Reference ${year} ${pasteKind} CSV text or HTML here...`}
           />
         </div>
       </section>
@@ -508,25 +608,27 @@ export default function App() {
       <section className="card">
         <div className="section-head wrap">
           <div>
-            <h2>Files in <code>data/</code></h2>
+            <h2>
+              Collected Seasons &amp; Combine (<code>data/</code>)
+            </h2>
             <p className="muted small">
               {dataDir}
-              {detectedSeasonYears.length > 0 &&
-                ` · ${detectedSeasonYears.length} season(s) detected (${detectedSeasonYears[0]}–${detectedSeasonYears[detectedSeasonYears.length - 1]})`}
+              {seasonCoverage.length > 0 &&
+                ` · ${seasonCoverage.filter((s) => s.adv && s.opp).length}/${seasonCoverage.length} seasons have both Advanced + OppAdvanced`}
             </p>
           </div>
           <div className="button-row">
             <button
               className="btn btn-primary"
-              disabled={busy || detectedSeasonYears.length === 0}
+              disabled={busy || seasonCoverage.length === 0}
               onClick={() => handleCombineAll(false)}
             >
-              Combine All Basic + Advanced → AllSchoolStats.csv
+              Combine Advanced + OppAdvanced → AllSchoolStats.csv
             </button>
             {hasHistoryFile && (
               <button
                 className="btn"
-                disabled={busy || detectedSeasonYears.length === 0}
+                disabled={busy || seasonCoverage.length === 0}
                 onClick={() => handleCombineAll(true)}
               >
                 Combine with FUHistory → FUStats.csv
@@ -537,6 +639,28 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {seasonCoverage.length > 0 && (
+          <div className="coverage-row">
+            {seasonCoverage.map((s) => (
+              <button
+                key={s.year}
+                type="button"
+                className={`coverage-chip ${s.adv && s.opp ? "complete" : "partial"}`}
+                onClick={() => {
+                  setYear(s.year);
+                  setPasteKind(s.opp ? "Advanced" : "OppAdvanced");
+                }}
+                title="Click to select this season above"
+              >
+                <strong>{s.year}</strong>
+                <span>Adv {s.adv ? "✓" : "—"}</span>
+                <span>Opp {s.opp ? "✓" : "—"}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
         {dataFiles.length === 0 ? (
           <p className="muted">No CSV files found in the data folder yet.</p>
         ) : (
@@ -624,7 +748,8 @@ export default function App() {
               <option value={0}>Show all rows</option>
             </select>
             <span className="muted small">
-              Showing {displayedRows.length.toLocaleString()} of {visibleRows.length.toLocaleString()} matching rows
+              Showing {displayedRows.length.toLocaleString()} of{" "}
+              {visibleRows.length.toLocaleString()} matching rows
               {visibleRows.length !== activeDataset.rows.length
                 ? ` (${activeDataset.rows.length.toLocaleString()} total)`
                 : ""}
@@ -645,7 +770,9 @@ export default function App() {
               </thead>
               <tbody>
                 {displayedRows.map((row, idx) => (
-                  <tr key={`${row.Year ?? ""}-${row.Game ?? ""}-${row.Rk ?? ""}-${row.School ?? ""}-${idx}`}>
+                  <tr
+                    key={`${row.Year ?? ""}-${row.Game ?? ""}-${row.Rk ?? ""}-${row.School ?? ""}-${idx}`}
+                  >
                     {activeDataset.columns.map((col) => (
                       <td
                         key={col}

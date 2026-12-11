@@ -1,6 +1,6 @@
 /**
- * Parses and cleans Sports-Reference Men's CBB School Stats (Basic & Advanced)
- * from either raw HTML pages or CSV exports into clean, normalized tables.
+ * Parses, cleans, and combines Sports-Reference Men's CBB School Stats
+ * (Advanced School Stats & Advanced Opponent Stats, plus legacy Basic CSVs).
  */
 
 const WL_GROUPS = ["Overall", "Conf", "Home", "Away"];
@@ -23,6 +23,21 @@ export const SEASON_TOTAL_COLUMNS = [
   "TOV",
   "PF",
 ];
+
+export const OPP_ADVANCED_RENAME = {
+  ORtg: "DRtg",
+  FTr: "Opp_FTr",
+  "3PAr": "Opp_3PAr",
+  "TS%": "Opp_TS%",
+  "TRB%": "Opp_TRB%",
+  "AST%": "Opp_AST%",
+  "STL%": "Opp_STL%",
+  "BLK%": "Opp_BLK%",
+  "eFG%": "Opp_eFG%",
+  "TOV%": "Opp_TOV%",
+  "ORB%": "Opp_ORB%",
+  "FT/FGA": "Opp_FT/FGA",
+};
 
 function normalizeGroupPrefix(group) {
   const g = String(group || "").trim().replace(/\.$/, "");
@@ -83,14 +98,18 @@ export function parseCsvMatrix(text) {
 }
 
 /**
- * Disambiguate Sports-Reference's repeated W/L columns (Overall, Conf, Home, Away)
- * and drop empty spacer columns.
+ * Disambiguate Sports-Reference's repeated W/L columns (Overall, Conf, Home, Away),
+ * drop empty spacer columns, and rename opponent-advanced columns when kind === "OppAdvanced".
  */
-function cleanHeadersAndRows(rawHeaders, rawRows, { extractNcaa = true } = {}) {
+function cleanHeadersAndRows(rawHeaders, rawRows, { extractNcaa = true, kind = null } = {}) {
   let wCount = 0;
   let lCount = 0;
   const keepIndices = [];
   const columns = [];
+
+  const isOppAdv =
+    kind === "OppAdvanced" ||
+    rawHeaders.some((h) => String(h || "").trim() === "DRtg" || String(h || "").trim().startsWith("Opp_"));
 
   rawHeaders.forEach((rawCol, idx) => {
     const col = String(rawCol || "").trim();
@@ -106,6 +125,8 @@ function cleanHeadersAndRows(rawHeaders, rawRows, { extractNcaa = true } = {}) {
       const grp = WL_GROUPS[lCount] || `L${lCount + 1}`;
       name = grp === "Overall" ? "L" : `${grp}_L`;
       lCount += 1;
+    } else if (isOppAdv && col in OPP_ADVANCED_RENAME) {
+      name = OPP_ADVANCED_RENAME[col];
     }
     keepIndices.push(idx);
     columns.push(name);
@@ -158,9 +179,16 @@ function cleanHeadersAndRows(rawHeaders, rawRows, { extractNcaa = true } = {}) {
     rows.push(record);
   }
 
-  const detectedKind = outColumns.includes("Pace") || outColumns.includes("ORtg")
-    ? "Advanced"
-    : "Basic";
+  let detectedKind = kind;
+  if (!detectedKind) {
+    if (outColumns.includes("DRtg") || outColumns.some((c) => c.startsWith("Opp_"))) {
+      detectedKind = "OppAdvanced";
+    } else if (outColumns.includes("Pace") || outColumns.includes("ORtg")) {
+      detectedKind = "Advanced";
+    } else {
+      detectedKind = "Basic";
+    }
+  }
 
   return {
     kind: detectedKind,
@@ -179,8 +207,7 @@ export function parseSchoolStatsCsv(csvText, options = {}) {
     throw new Error("CSV appears to be empty.");
   }
 
-  // Locate the header row containing both Rk and School (row 0 or row 1).
-  let headerIdx = matrix.findIndex(
+  const headerIdx = matrix.findIndex(
     (r) => r.some((c) => c.trim() === "Rk") && r.some((c) => c.trim() === "School")
   );
   if (headerIdx === -1) {
@@ -195,17 +222,32 @@ export function parseSchoolStatsCsv(csvText, options = {}) {
 /**
  * Parse a Sports-Reference HTML page (saved via Ctrl+S or fetched via HTTP).
  */
-export function parseSchoolStatsHtml(htmlText, preferredKind = "Basic", options = {}) {
+export function parseSchoolStatsHtml(htmlText, preferredKind = "Advanced", options = {}) {
   if (typeof DOMParser === "undefined") {
     throw new Error("HTML parsing requires a browser DOMParser environment.");
   }
   const doc = new DOMParser().parseFromString(htmlText, "text/html");
-  const primaryId = preferredKind === "Advanced" ? "adv_school_stats" : "basic_school_stats";
-  const fallbackId = preferredKind === "Advanced" ? "basic_school_stats" : "adv_school_stats";
 
-  let table =
-    doc.querySelector(`table#${primaryId}`) ||
-    doc.querySelector(`table#${fallbackId}`) ||
+  const pageTitle = (doc.querySelector("title")?.textContent || "").toLowerCase();
+  const oppTable =
+    doc.querySelector("table#adv_opp_stats") ||
+    doc.querySelector("table#advanced-opponent-stats") ||
+    doc.querySelector("table#basic_opp_stats");
+  const advTable =
+    doc.querySelector("table#adv_school_stats") ||
+    doc.querySelector("table#advanced-school-stats");
+
+  let detectedKind = preferredKind;
+  if (oppTable || pageTitle.includes("opponent")) {
+    detectedKind = "OppAdvanced";
+  } else if (advTable || pageTitle.includes("advanced school")) {
+    detectedKind = "Advanced";
+  }
+
+  const table =
+    (detectedKind === "OppAdvanced" ? oppTable : advTable) ||
+    advTable ||
+    oppTable ||
     Array.from(doc.querySelectorAll("table")).find((t) => {
       const txt = t.querySelector("thead")?.textContent || "";
       return txt.includes("Rk") && txt.includes("School");
@@ -213,7 +255,7 @@ export function parseSchoolStatsHtml(htmlText, preferredKind = "Basic", options 
 
   if (!table) {
     throw new Error(
-      `Could not find table #${primaryId} in the HTML. Make sure you saved the full Sports-Reference school stats page.`
+      "Could not find an Advanced School Stats or Advanced Opponent Stats table in the HTML."
     );
   }
 
@@ -222,7 +264,6 @@ export function parseSchoolStatsHtml(htmlText, preferredKind = "Basic", options 
     throw new Error("Table has no header rows.");
   }
 
-  // Map over-header colspans when a 2-row thead is present.
   const groupRow = headRows.length > 1 ? headRows[0] : null;
   const colRow = headRows[headRows.length - 1];
 
@@ -249,18 +290,18 @@ export function parseSchoolStatsHtml(htmlText, preferredKind = "Basic", options 
     .filter((tr) => !tr.classList.contains("thead") && !tr.classList.contains("over_header"))
     .map((tr) => Array.from(tr.children).map((cell) => cell.textContent.trim()));
 
-  return cleanHeadersAndRows(rawHeaders, bodyRows, options);
+  return cleanHeadersAndRows(rawHeaders, bodyRows, { ...options, kind: detectedKind });
 }
 
 /**
  * Auto-detect HTML vs CSV input and parse cleanly.
  */
-export function parseInputAuto(text, preferredKind = "Basic", options = {}) {
+export function parseInputAuto(text, preferredKind = "Advanced", options = {}) {
   const sample = String(text || "").trimStart().slice(0, 400).toLowerCase();
   if (sample.includes("<!doctype") || sample.includes("<html") || sample.includes("<table")) {
     return parseSchoolStatsHtml(text, preferredKind, options);
   }
-  return parseSchoolStatsCsv(text, options);
+  return parseSchoolStatsCsv(text, { ...options, kind: preferredKind });
 }
 
 /**
@@ -280,12 +321,19 @@ export function toCsv(columns, rows) {
 }
 
 /**
- * Infer year and Basic/Advanced kind from an uploaded filename like "2025Advanced.csv".
+ * Infer year and Advanced / OppAdvanced kind from a filename like "2025OppAdvanced.csv".
  */
 export function inferMetaFromFilename(filename) {
   const yearMatch = String(filename || "").match(/(20\d{2}|19\d{2})/);
   const lower = String(filename || "").toLowerCase();
-  const kind = lower.includes("adv") ? "Advanced" : lower.includes("basic") ? "Basic" : null;
+  let kind = null;
+  if (lower.includes("opp")) {
+    kind = "OppAdvanced";
+  } else if (lower.includes("adv")) {
+    kind = "Advanced";
+  } else if (lower.includes("basic")) {
+    kind = "Basic";
+  }
   return {
     year: yearMatch ? Number(yearMatch[1]) : null,
     kind,
@@ -293,83 +341,113 @@ export function inferMetaFromFilename(filename) {
 }
 
 /**
- * Combine multiple seasons of Basic and Advanced school stats into one unified dataset.
- * Input: array of { year: number, basicCsv?: string, advancedCsv?: string }
+ * Combine multiple seasons of Advanced School Stats + Advanced Opponent Stats
+ * into one unified per-game / tempo-free dataset (with DRtg and NetRtg).
+ * Input: array of { year: number, advancedCsv?: string, oppAdvancedCsv?: string }
  */
 export function combineSeasonDatasets(seasonEntries, options = {}) {
   const extractNcaa = options.extractNcaa ?? true;
+  const perGame = options.perGame ?? true;
   const sorted = [...seasonEntries].sort((a, b) => a.year - b.year);
 
-  const basicColOrder = [];
-  const advOnlyColOrder = [];
+  const advColOrder = [];
+  const oppOnlyColOrder = [];
   const combinedRows = [];
   const yearsIncluded = [];
   const warnings = [];
+  let hasBothOrtgAndDrtg = false;
 
   for (const entry of sorted) {
-    const basic = entry.basicCsv ? parseSchoolStatsCsv(entry.basicCsv, { extractNcaa }) : null;
-    const adv = entry.advancedCsv ? parseSchoolStatsCsv(entry.advancedCsv, { extractNcaa }) : null;
-    if (!basic && !adv) continue;
+    const adv = entry.advancedCsv
+      ? parseSchoolStatsCsv(entry.advancedCsv, { extractNcaa, kind: "Advanced" })
+      : null;
+    const opp = entry.oppAdvancedCsv
+      ? parseSchoolStatsCsv(entry.oppAdvancedCsv, { extractNcaa, kind: "OppAdvanced" })
+      : null;
+    if (!adv && !opp) continue;
 
     yearsIncluded.push(entry.year);
 
-    if (basic) {
-      for (const col of basic.columns) {
-        if (!basicColOrder.includes(col)) basicColOrder.push(col);
-      }
-    }
     if (adv) {
       for (const col of adv.columns) {
-        if (!basicColOrder.includes(col) && !advOnlyColOrder.includes(col)) {
-          advOnlyColOrder.push(col);
+        if (!advColOrder.includes(col)) advColOrder.push(col);
+      }
+    }
+    if (opp) {
+      for (const col of opp.columns) {
+        if (!advColOrder.includes(col) && !oppOnlyColOrder.includes(col)) {
+          oppOnlyColOrder.push(col);
         }
       }
     }
 
-    const advBySchool = new Map();
-    if (adv) {
-      for (const row of adv.rows) {
-        advBySchool.set(row.School, row);
-      }
+    if (adv && !opp) {
+      warnings.push(`${entry.year}: missing OppAdvanced.csv (defensive columns left blank).`);
+    } else if (!adv && opp) {
+      warnings.push(`${entry.year}: missing Advanced.csv (offensive columns left blank).`);
+    }
+
+    const oppBySchool = new Map();
+    if (opp) {
+      for (const row of opp.rows) oppBySchool.set(row.School, row);
     }
 
     const seenSchools = new Set();
-    let unmatchedAdvCount = 0;
+    let unmatchedOppCount = 0;
 
-    if (basic) {
-      for (const bRow of basic.rows) {
-        seenSchools.add(bRow.School);
-        const aRow = advBySchool.get(bRow.School);
-        if (adv && !aRow) unmatchedAdvCount += 1;
+    if (adv) {
+      for (const aRow of adv.rows) {
+        seenSchools.add(aRow.School);
+        const oRow = oppBySchool.get(aRow.School);
+        if (opp && !oRow) unmatchedOppCount += 1;
 
-        const merged = { Year: entry.year, ...bRow };
-        if (aRow) {
-          for (const col of adv.columns) {
+        const merged = { Year: entry.year, ...aRow };
+        if (oRow) {
+          for (const col of opp.columns) {
             if (!(col in merged) || merged[col] === "" || merged[col] === undefined) {
-              merged[col] = aRow[col];
+              merged[col] = oRow[col];
             }
           }
+        }
+        if (
+          typeof merged.ORtg === "number" &&
+          typeof merged.DRtg === "number"
+        ) {
+          merged.NetRtg = Math.round((merged.ORtg - merged.DRtg) * 100) / 100;
+          hasBothOrtgAndDrtg = true;
         }
         combinedRows.push(merged);
       }
     }
 
-    if (adv) {
-      for (const aRow of adv.rows) {
-        if (seenSchools.has(aRow.School)) continue;
-        combinedRows.push({ Year: entry.year, ...aRow });
+    if (opp) {
+      for (const oRow of opp.rows) {
+        if (seenSchools.has(oRow.School)) continue;
+        combinedRows.push({ Year: entry.year, ...oRow });
       }
     }
 
-    if (unmatchedAdvCount > 0) {
+    if (unmatchedOppCount > 0) {
       warnings.push(
-        `${entry.year}: ${unmatchedAdvCount} team(s) in Basic had no matching Advanced row (kept with blank advanced stats).`
+        `${entry.year}: ${unmatchedOppCount} team(s) in Advanced had no matching OppAdvanced row.`
       );
     }
   }
 
-  const columns = ["Year", ...basicColOrder, ...advOnlyColOrder];
-  const perGame = options.perGame ?? true;
+  // Place DRtg and NetRtg right next to ORtg when present for readability
+  const baseOrder = [...advColOrder, ...oppOnlyColOrder];
+  const columns = ["Year"];
+  for (const col of baseOrder) {
+    if (col === "DRtg" && hasBothOrtgAndDrtg) continue;
+    columns.push(col);
+    if (col === "ORtg" && hasBothOrtgAndDrtg) {
+      columns.push("DRtg", "NetRtg");
+    }
+  }
+  if (!columns.includes("DRtg") && baseOrder.includes("DRtg")) {
+    columns.push("DRtg");
+  }
+
   const totalColSet = new Set(SEASON_TOTAL_COLUMNS);
 
   const normalizedRows = combinedRows.map((row) => {
@@ -443,9 +521,10 @@ export function combineStatsWithHistory(historyCsvText, combinedStats) {
     histHeaders.forEach((h, i) => {
       const val = String(rawRow[i] ?? "").trim();
       const num = Number(val);
-      record[h] = val !== "" && !Number.isNaN(num) && h !== "Region" && h !== "AFTeam" && h !== "AUTeam"
-        ? num
-        : val;
+      record[h] =
+        val !== "" && !Number.isNaN(num) && h !== "Region" && h !== "AFTeam" && h !== "AUTeam"
+          ? num
+          : val;
     });
 
     const fStats = statsIndex.get(`${yr}||${record.AFTeam}`);
