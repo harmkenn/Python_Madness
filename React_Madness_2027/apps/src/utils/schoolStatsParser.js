@@ -1,0 +1,471 @@
+/**
+ * Parses and cleans Sports-Reference Men's CBB School Stats (Basic & Advanced)
+ * from either raw HTML pages or CSV exports into clean, normalized tables.
+ */
+
+const WL_GROUPS = ["Overall", "Conf", "Home", "Away"];
+
+export const SEASON_TOTAL_COLUMNS = [
+  "Tm.",
+  "Opp.",
+  "MP",
+  "FG",
+  "FGA",
+  "3P",
+  "3PA",
+  "FT",
+  "FTA",
+  "ORB",
+  "TRB",
+  "AST",
+  "STL",
+  "BLK",
+  "TOV",
+  "PF",
+];
+
+function normalizeGroupPrefix(group) {
+  const g = String(group || "").trim().replace(/\.$/, "");
+  if (g === "Conf" || g === "Conference") return "Conf";
+  if (g === "Home") return "Home";
+  if (g === "Away") return "Away";
+  return "";
+}
+
+/**
+ * RFC-4180 CSV parser handling quoted commas and embedded quotes.
+ */
+export function parseCsvMatrix(text) {
+  const rows = [];
+  let row = [];
+  let field = "";
+  let inQuotes = false;
+
+  const src = String(text || "").replace(/^\uFEFF/, "");
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\r") {
+      if (src[i + 1] === "\n") i += 1;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else if (ch === "\n") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((cell) => cell.trim() !== ""));
+}
+
+/**
+ * Disambiguate Sports-Reference's repeated W/L columns (Overall, Conf, Home, Away)
+ * and drop empty spacer columns.
+ */
+function cleanHeadersAndRows(rawHeaders, rawRows, { extractNcaa = true } = {}) {
+  let wCount = 0;
+  let lCount = 0;
+  const keepIndices = [];
+  const columns = [];
+
+  rawHeaders.forEach((rawCol, idx) => {
+    const col = String(rawCol || "").trim();
+    if (!col || /^Unnamed/i.test(col)) {
+      return;
+    }
+    let name = col;
+    if (col === "W") {
+      const grp = WL_GROUPS[wCount] || `W${wCount + 1}`;
+      name = grp === "Overall" ? "W" : `${grp}_W`;
+      wCount += 1;
+    } else if (col === "L") {
+      const grp = WL_GROUPS[lCount] || `L${lCount + 1}`;
+      name = grp === "Overall" ? "L" : `${grp}_L`;
+      lCount += 1;
+    }
+    keepIndices.push(idx);
+    columns.push(name);
+  });
+
+  const rkPos = columns.indexOf("Rk");
+  const schoolPos = columns.indexOf("School");
+  if (rkPos === -1 || schoolPos === -1) {
+    throw new Error("Could not find 'Rk' and 'School' columns in the table.");
+  }
+
+  let outColumns = [...columns];
+  const hasMadeNcaa = outColumns.includes("Made_NCAA");
+  if (extractNcaa && !hasMadeNcaa) {
+    outColumns.splice(schoolPos + 1, 0, "Made_NCAA");
+  }
+
+  const rows = [];
+  let ncaaCount = 0;
+
+  for (const rawRow of rawRows) {
+    const picked = keepIndices.map((idx) => String(rawRow[idx] ?? "").trim());
+    const rkVal = picked[rkPos];
+    if (!/^\d+$/.test(rkVal)) {
+      continue;
+    }
+
+    const record = {};
+    columns.forEach((col, i) => {
+      let val = picked[i];
+      if (col === "School") {
+        const isNcaa = /\s+NCAA$/.test(val);
+        if (isNcaa) ncaaCount += 1;
+        if (extractNcaa) {
+          val = val.replace(/\s+NCAA$/, "").trim();
+          record.Made_NCAA = isNcaa ? 1 : 0;
+        }
+        record[col] = val;
+      } else if (col === "Made_NCAA") {
+        const flag = val === "1" || val.toLowerCase() === "true" ? 1 : 0;
+        if (flag) ncaaCount += 1;
+        record[col] = flag;
+      } else if (val === "") {
+        record[col] = "";
+      } else {
+        const num = Number(val);
+        record[col] = Number.isNaN(num) ? val : num;
+      }
+    });
+    rows.push(record);
+  }
+
+  const detectedKind = outColumns.includes("Pace") || outColumns.includes("ORtg")
+    ? "Advanced"
+    : "Basic";
+
+  return {
+    kind: detectedKind,
+    columns: outColumns,
+    rows,
+    ncaaCount,
+  };
+}
+
+/**
+ * Parse a Sports-Reference CSV export (with or without the top super-header row).
+ */
+export function parseSchoolStatsCsv(csvText, options = {}) {
+  const matrix = parseCsvMatrix(csvText);
+  if (matrix.length < 2) {
+    throw new Error("CSV appears to be empty.");
+  }
+
+  // Locate the header row containing both Rk and School (row 0 or row 1).
+  let headerIdx = matrix.findIndex(
+    (r) => r.some((c) => c.trim() === "Rk") && r.some((c) => c.trim() === "School")
+  );
+  if (headerIdx === -1) {
+    throw new Error("CSV does not contain 'Rk' and 'School' headers.");
+  }
+
+  const headers = matrix[headerIdx];
+  const dataRows = matrix.slice(headerIdx + 1);
+  return cleanHeadersAndRows(headers, dataRows, options);
+}
+
+/**
+ * Parse a Sports-Reference HTML page (saved via Ctrl+S or fetched via HTTP).
+ */
+export function parseSchoolStatsHtml(htmlText, preferredKind = "Basic", options = {}) {
+  if (typeof DOMParser === "undefined") {
+    throw new Error("HTML parsing requires a browser DOMParser environment.");
+  }
+  const doc = new DOMParser().parseFromString(htmlText, "text/html");
+  const primaryId = preferredKind === "Advanced" ? "adv_school_stats" : "basic_school_stats";
+  const fallbackId = preferredKind === "Advanced" ? "basic_school_stats" : "adv_school_stats";
+
+  let table =
+    doc.querySelector(`table#${primaryId}`) ||
+    doc.querySelector(`table#${fallbackId}`) ||
+    Array.from(doc.querySelectorAll("table")).find((t) => {
+      const txt = t.querySelector("thead")?.textContent || "";
+      return txt.includes("Rk") && txt.includes("School");
+    });
+
+  if (!table) {
+    throw new Error(
+      `Could not find table #${primaryId} in the HTML. Make sure you saved the full Sports-Reference school stats page.`
+    );
+  }
+
+  const headRows = Array.from(table.querySelectorAll("thead tr"));
+  if (headRows.length === 0) {
+    throw new Error("Table has no header rows.");
+  }
+
+  // Map over-header colspans when a 2-row thead is present.
+  const groupRow = headRows.length > 1 ? headRows[0] : null;
+  const colRow = headRows[headRows.length - 1];
+
+  const groupLabels = [];
+  if (groupRow) {
+    for (const cell of Array.from(groupRow.children)) {
+      const span = Number(cell.getAttribute("colspan") || 1);
+      const label = cell.textContent.trim();
+      for (let i = 0; i < span; i += 1) groupLabels.push(label);
+    }
+  }
+
+  const rawHeaders = Array.from(colRow.children).map((cell, idx) => {
+    const name = cell.textContent.trim();
+    const prefix = normalizeGroupPrefix(groupLabels[idx]);
+    if (!name) return "";
+    if ((name === "W" || name === "L") && prefix) {
+      return `${prefix}_${name}`;
+    }
+    return name;
+  });
+
+  const bodyRows = Array.from(table.querySelectorAll("tbody tr"))
+    .filter((tr) => !tr.classList.contains("thead") && !tr.classList.contains("over_header"))
+    .map((tr) => Array.from(tr.children).map((cell) => cell.textContent.trim()));
+
+  return cleanHeadersAndRows(rawHeaders, bodyRows, options);
+}
+
+/**
+ * Auto-detect HTML vs CSV input and parse cleanly.
+ */
+export function parseInputAuto(text, preferredKind = "Basic", options = {}) {
+  const sample = String(text || "").trimStart().slice(0, 400).toLowerCase();
+  if (sample.includes("<!doctype") || sample.includes("<html") || sample.includes("<table")) {
+    return parseSchoolStatsHtml(text, preferredKind, options);
+  }
+  return parseSchoolStatsCsv(text, options);
+}
+
+/**
+ * Serialize columns + row objects to RFC-4180 CSV.
+ */
+export function toCsv(columns, rows) {
+  const escape = (value) => {
+    const str = value === null || value === undefined ? "" : String(value);
+    if (/[",\r\n]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  };
+  const headerLine = columns.map(escape).join(",");
+  const bodyLines = rows.map((row) => columns.map((col) => escape(row[col])).join(","));
+  return `${headerLine}\n${bodyLines.join("\n")}\n`;
+}
+
+/**
+ * Infer year and Basic/Advanced kind from an uploaded filename like "2025Advanced.csv".
+ */
+export function inferMetaFromFilename(filename) {
+  const yearMatch = String(filename || "").match(/(20\d{2}|19\d{2})/);
+  const lower = String(filename || "").toLowerCase();
+  const kind = lower.includes("adv") ? "Advanced" : lower.includes("basic") ? "Basic" : null;
+  return {
+    year: yearMatch ? Number(yearMatch[1]) : null,
+    kind,
+  };
+}
+
+/**
+ * Combine multiple seasons of Basic and Advanced school stats into one unified dataset.
+ * Input: array of { year: number, basicCsv?: string, advancedCsv?: string }
+ */
+export function combineSeasonDatasets(seasonEntries, options = {}) {
+  const extractNcaa = options.extractNcaa ?? true;
+  const sorted = [...seasonEntries].sort((a, b) => a.year - b.year);
+
+  const basicColOrder = [];
+  const advOnlyColOrder = [];
+  const combinedRows = [];
+  const yearsIncluded = [];
+  const warnings = [];
+
+  for (const entry of sorted) {
+    const basic = entry.basicCsv ? parseSchoolStatsCsv(entry.basicCsv, { extractNcaa }) : null;
+    const adv = entry.advancedCsv ? parseSchoolStatsCsv(entry.advancedCsv, { extractNcaa }) : null;
+    if (!basic && !adv) continue;
+
+    yearsIncluded.push(entry.year);
+
+    if (basic) {
+      for (const col of basic.columns) {
+        if (!basicColOrder.includes(col)) basicColOrder.push(col);
+      }
+    }
+    if (adv) {
+      for (const col of adv.columns) {
+        if (!basicColOrder.includes(col) && !advOnlyColOrder.includes(col)) {
+          advOnlyColOrder.push(col);
+        }
+      }
+    }
+
+    const advBySchool = new Map();
+    if (adv) {
+      for (const row of adv.rows) {
+        advBySchool.set(row.School, row);
+      }
+    }
+
+    const seenSchools = new Set();
+    let unmatchedAdvCount = 0;
+
+    if (basic) {
+      for (const bRow of basic.rows) {
+        seenSchools.add(bRow.School);
+        const aRow = advBySchool.get(bRow.School);
+        if (adv && !aRow) unmatchedAdvCount += 1;
+
+        const merged = { Year: entry.year, ...bRow };
+        if (aRow) {
+          for (const col of adv.columns) {
+            if (!(col in merged) || merged[col] === "" || merged[col] === undefined) {
+              merged[col] = aRow[col];
+            }
+          }
+        }
+        combinedRows.push(merged);
+      }
+    }
+
+    if (adv) {
+      for (const aRow of adv.rows) {
+        if (seenSchools.has(aRow.School)) continue;
+        combinedRows.push({ Year: entry.year, ...aRow });
+      }
+    }
+
+    if (unmatchedAdvCount > 0) {
+      warnings.push(
+        `${entry.year}: ${unmatchedAdvCount} team(s) in Basic had no matching Advanced row (kept with blank advanced stats).`
+      );
+    }
+  }
+
+  const columns = ["Year", ...basicColOrder, ...advOnlyColOrder];
+  const perGame = options.perGame ?? true;
+  const totalColSet = new Set(SEASON_TOTAL_COLUMNS);
+
+  const normalizedRows = combinedRows.map((row) => {
+    const games = Number(row.G);
+    const canDivide = perGame && Number.isFinite(games) && games > 0;
+    const out = {};
+    for (const col of columns) {
+      const val = row[col] ?? "";
+      if (canDivide && totalColSet.has(col) && val !== "" && Number.isFinite(Number(val))) {
+        out[col] = Math.round((Number(val) / games) * 100) / 100;
+      } else {
+        out[col] = val;
+      }
+    }
+    return out;
+  });
+
+  const ncaaCount = normalizedRows.filter(
+    (r) => r.Made_NCAA === 1 || /\s+NCAA$/.test(String(r.School || ""))
+  ).length;
+
+  return {
+    kind: "Combined",
+    columns,
+    rows: normalizedRows,
+    years: yearsIncluded,
+    ncaaCount,
+    warnings,
+  };
+}
+
+/**
+ * Join FUHistory.csv tournament games with combined AllSchoolStats by (Year, AFTeam / AUTeam).
+ */
+export function combineStatsWithHistory(historyCsvText, combinedStats) {
+  const matrix = parseCsvMatrix(historyCsvText);
+  if (matrix.length < 2) {
+    throw new Error("FUHistory.csv appears to be empty.");
+  }
+  const histHeaders = matrix[0].map((h) => h.trim());
+  const yearIdx = histHeaders.indexOf("Year");
+  const afIdx = histHeaders.indexOf("AFTeam");
+  const auIdx = histHeaders.indexOf("AUTeam");
+  if (yearIdx === -1 || afIdx === -1 || auIdx === -1) {
+    throw new Error("FUHistory.csv must contain Year, AFTeam, and AUTeam columns.");
+  }
+
+  const availableYears = new Set(combinedStats.years);
+  const statCols = combinedStats.columns.filter(
+    (c) => c !== "Year" && c !== "School" && c !== "Rk" && c !== "Made_NCAA"
+  );
+  const statsIndex = new Map();
+  for (const row of combinedStats.rows) {
+    statsIndex.set(`${row.Year}||${row.School}`, row);
+  }
+
+  const columns = [
+    ...histHeaders,
+    ...statCols.map((c) => `F_${c}`),
+    ...statCols.map((c) => `U_${c}`),
+  ];
+
+  const rows = [];
+  const missingTeams = new Set();
+
+  for (const rawRow of matrix.slice(1)) {
+    const yr = Number(rawRow[yearIdx]);
+    if (!availableYears.has(yr)) continue;
+
+    const record = {};
+    histHeaders.forEach((h, i) => {
+      const val = String(rawRow[i] ?? "").trim();
+      const num = Number(val);
+      record[h] = val !== "" && !Number.isNaN(num) && h !== "Region" && h !== "AFTeam" && h !== "AUTeam"
+        ? num
+        : val;
+    });
+
+    const fStats = statsIndex.get(`${yr}||${record.AFTeam}`);
+    const uStats = statsIndex.get(`${yr}||${record.AUTeam}`);
+    if (!fStats) missingTeams.add(`${yr}: ${record.AFTeam}`);
+    if (!uStats) missingTeams.add(`${yr}: ${record.AUTeam}`);
+
+    for (const c of statCols) {
+      record[`F_${c}`] = fStats ? (fStats[c] ?? "") : "";
+      record[`U_${c}`] = uStats ? (uStats[c] ?? "") : "";
+    }
+    rows.push(record);
+  }
+
+  return {
+    kind: "HistoryCombined",
+    columns,
+    rows,
+    years: combinedStats.years,
+    ncaaCount: rows.length,
+    missingTeams: Array.from(missingTeams).sort(),
+  };
+}
