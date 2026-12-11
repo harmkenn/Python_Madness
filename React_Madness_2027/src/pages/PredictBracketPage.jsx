@@ -7,7 +7,7 @@ import {
   parseSchoolStatsIndex,
 } from "../utils/bracketData.js";
 import { parseCsvMatrix, toCsv } from "../utils/schoolStatsParser.js";
-import { predictTournamentBracket } from "../utils/ridgePredictor.js";
+import { MODEL_MODES, predictTournamentBracket } from "../utils/ridgePredictor.js";
 
 const ALPHA_STOPS = [0.1, 1, 10, 50, 100, 250];
 const ROUND_SHORT = {
@@ -32,11 +32,11 @@ function PredTeamLine({ seed, team, score, isWinner, correct, compact }) {
   );
 }
 
-function PredGameCard({ game, compact = false }) {
+function PredGameCard({ game, compact = false, showProb = false }) {
   const fWon = game.PWTeam === game.PFTeam;
   const title = game.ActualWinner
-    ? `Game ${game.Game} · Pick: ${game.PWTeam} · Actual: ${game.ActualMatchup} (+${game.ESPN_Score} pts)`
-    : `Game ${game.Game} · Pick: ${game.PWTeam}`;
+    ? `Game ${game.Game} · Pick: ${game.PWTeam} (${game.WinProb.toFixed(1)}%) · Actual: ${game.ActualMatchup} (+${game.ESPN_Score} pts)`
+    : `Game ${game.Game} · Pick: ${game.PWTeam} (${game.WinProb.toFixed(1)}%)`;
 
   return (
     <div className={`pred-game-card ${game.Correct ? "card-right" : "card-wrong"}`} title={title}>
@@ -57,6 +57,11 @@ function PredGameCard({ game, compact = false }) {
         correct={game.Correct}
         compact={compact}
       />
+      {showProb && (
+        <div className="prob-strip">
+          Win prob: <strong>{game.WinProb.toFixed(1)}%</strong>
+        </div>
+      )}
     </div>
   );
 }
@@ -96,10 +101,11 @@ export default function PredictBracketPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
 
+  const [modelMode, setModelMode] = useState("ensemble");
   const [targetYear, setTargetYear] = useState(2026);
   const [trainStartYear, setTrainStartYear] = useState(2021);
   const [trainEndYear, setTrainEndYear] = useState(2025);
-  const [alphaIdx, setAlphaIdx] = useState(3); // 50
+  const [alphaIdx, setAlphaIdx] = useState(2); // 10
   const [excludeRecordCols, setExcludeRecordCols] = useState(false);
   const [activeTab, setActiveTab] = useState("bracket"); // "bracket" | "table" | "drivers"
   const [roundFilter, setRoundFilter] = useState("ALL");
@@ -121,7 +127,7 @@ export default function PredictBracketPage() {
         }
         if (!statsResp.ok || !statsJson.ok || !statsJson.csv) {
           throw new Error(
-            "AllSchoolStats.csv was not found. Open Update Data and combine your Basic + Advanced files first."
+            "AllSchoolStats.csv was not found. Open Update Data and combine your Advanced + OppAdvanced files first."
           );
         }
 
@@ -164,7 +170,7 @@ export default function PredictBracketPage() {
     };
   }, []);
 
-  const alpha = ALPHA_STOPS[alphaIdx] ?? 50;
+  const alpha = ALPHA_STOPS[alphaIdx] ?? 10;
 
   const prediction = useMemo(() => {
     if (loading || loadError || games.length === 0 || allStatsColumns.length === 0) {
@@ -180,6 +186,7 @@ export default function PredictBracketPage() {
         trainEndYear,
         alpha,
         excludeRecordCols,
+        modelMode,
       });
       return { result, error: "" };
     } catch (err) {
@@ -196,6 +203,7 @@ export default function PredictBracketPage() {
     trainEndYear,
     alpha,
     excludeRecordCols,
+    modelMode,
   ]);
 
   const result = prediction.result;
@@ -237,6 +245,7 @@ export default function PredictBracketPage() {
       "PUScore",
       "PWSeed",
       "PWTeam",
+      "WinProb",
       "ActualWinner",
       "Correct",
       "ESPN_Score",
@@ -245,7 +254,7 @@ export default function PredictBracketPage() {
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = `PredictedBracket_${result.targetYear}_alpha${result.alpha}.csv`;
+    link.download = `PredictedBracket_${result.targetYear}_${result.modelMode}_a${result.alpha}.csv`;
     link.click();
     URL.revokeObjectURL(link.href);
   }
@@ -255,17 +264,19 @@ export default function PredictBracketPage() {
   const semi2 = byGame.get(62);
   const finalGame = byGame.get(63);
 
-  const predictableYears = statsYears.slice(1); // need at least 1 prior season
+  const predictableYears = statsYears.slice(1);
   const trainYearOptions = statsYears.filter((y) => y < targetYear);
+  const isSymmetric = modelMode !== "ridge_scores";
 
   return (
     <div className="predict-page">
       <div className="predict-header">
         <div>
-          <h1>Tournament Bracket Predictor (Ridge Regression)</h1>
+          <h1>Tournament Bracket Predictor</h1>
           <p className="muted">
-            Trains standardized Ridge Regression models on prior seasons&apos; per-game stats from{" "}
-            <code>AllSchoolStats.csv</code> and simulates all 6 rounds of the selected tournament.
+            Symmetric difference features (<code>ΔStat = Team A − Team B</code>) with 2× symmetry
+            augmentation, <code>DRtg</code>/<code>NetRtg</code>, L2 Logistic Regression, and Ridge
+            Regression trained chronologically on <code>AllSchoolStats.csv</code>.
           </p>
         </div>
         <button
@@ -279,6 +290,21 @@ export default function PredictBracketPage() {
       </div>
 
       <section className="predict-controls">
+        <div className="control-group">
+          <label htmlFor="pred-model">Model</label>
+          <select
+            id="pred-model"
+            value={modelMode}
+            onChange={(e) => setModelMode(e.target.value)}
+          >
+            {MODEL_MODES.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
         <div className="control-group">
           <label htmlFor="pred-target">Predict year</label>
           <select
@@ -334,7 +360,7 @@ export default function PredictBracketPage() {
 
         <div className="control-group slider-group">
           <label htmlFor="pred-alpha">
-            Ridge alpha: <strong>{alpha}</strong>
+            L2 penalty (alpha): <strong>{alpha}</strong>
           </label>
           <input
             id="pred-alpha"
@@ -388,7 +414,10 @@ export default function PredictBracketPage() {
                 #{result.predictedChampion?.seed} {result.predictedChampion?.team}
               </strong>
               {result.actualChampion && (
-                <span className="kpi-sub">Actual: {result.actualChampion}</span>
+                <span className="kpi-sub">
+                  Actual: {result.actualChampion}
+                  {finalGame ? ` · Title win prob ${finalGame.WinProb.toFixed(1)}%` : ""}
+                </span>
               )}
             </div>
             <div className="kpi-card">
@@ -397,7 +426,9 @@ export default function PredictBracketPage() {
                 {result.trainYears[0]}–{result.trainYears[result.trainYears.length - 1]}
               </strong>
               <span className="kpi-sub">
-                {result.trainGameCount} games · {result.featureCount} features
+                {result.trainGameCount} games
+                {isSymmetric ? ` (${result.effectiveTrainRows} symmetric rows)` : ""} ·{" "}
+                {result.featureCount} {isSymmetric ? "Δ features" : "features"}
               </span>
             </div>
           </section>
@@ -454,15 +485,15 @@ export default function PredictBracketPage() {
                   <div className="national-row">
                     <div className="national-slot">
                       <div className="slot-label">Semifinal 1</div>
-                      {semi1 && <PredGameCard game={semi1} />}
+                      {semi1 && <PredGameCard game={semi1} showProb />}
                     </div>
                     <div className="national-slot">
                       <div className="slot-label">Semifinal 2</div>
-                      {semi2 && <PredGameCard game={semi2} />}
+                      {semi2 && <PredGameCard game={semi2} showProb />}
                     </div>
                     <div className="national-slot champ-slot">
                       <div className="slot-label">National Championship</div>
-                      {finalGame && <PredGameCard game={finalGame} />}
+                      {finalGame && <PredGameCard game={finalGame} showProb />}
                     </div>
                   </div>
                 </section>
@@ -509,6 +540,7 @@ export default function PredictBracketPage() {
                       <th>Underdog</th>
                       <th>Pred</th>
                       <th>Predicted Winner</th>
+                      <th>Win %</th>
                       <th>Actual Winner</th>
                       <th>ESPN</th>
                     </tr>
@@ -529,6 +561,7 @@ export default function PredictBracketPage() {
                         <td className="winner-col">
                           #{g.PWSeed} {g.PWTeam}
                         </td>
+                        <td className="num-cell">{g.WinProb.toFixed(1)}%</td>
                         <td>{g.ActualWinner || "—"}</td>
                         <td className="num-cell espn-col">{g.ESPN_Score}</td>
                       </tr>
@@ -541,11 +574,14 @@ export default function PredictBracketPage() {
 
           {activeTab === "drivers" && (
             <section className="drivers-card">
-              <h3>Top 20 Win-Margin Drivers (Standardized Ridge Weights: Favored − Underdog)</h3>
+              <h3>
+                Top 20 Model Drivers (
+                {MODEL_MODES.find((m) => m.id === result.modelMode)?.label || result.modelMode})
+              </h3>
               <p className="muted small">
-                Positive values increase the predicted margin for the favored team; negative values
-                favor the underdog. Prefixes <code>F_</code> and <code>U_</code> denote favored and
-                underdog season stats.
+                {isSymmetric
+                  ? "Positive weights mean having a higher value of that stat increases a team's win probability / margin (e.g., +ΔSRS, +ΔNetRtg); negative weights mean lower is better (e.g., −ΔDRtg, −ΔSeed, −ΔTOV%)."
+                  : "Positive values increase predicted margin for the favored team; negative values favor the underdog."}
               </p>
               <div className="drivers-list">
                 {result.featureWeights.slice(0, 20).map((fw) => {
