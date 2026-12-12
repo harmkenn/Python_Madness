@@ -103,7 +103,7 @@ export default function PredictBracketPage() {
 
   const [modelMode, setModelMode] = useState("ensemble");
   const [targetYear, setTargetYear] = useState(2026);
-  const [trainStartYear, setTrainStartYear] = useState(2021);
+  const [trainStartYear, setTrainStartYear] = useState(2010);
   const [trainEndYear, setTrainEndYear] = useState(2025);
   const [alphaIdx, setAlphaIdx] = useState(2); // 10
   const [excludeRecordCols, setExcludeRecordCols] = useState(false);

@@ -216,7 +216,7 @@ function MatchupInspector({ game, statsIndex, onClose }) {
       ) : (
         <p className="muted small">
           Per-game season stats in <code>AllSchoolStats.csv</code> are available for seasons you have imported
-          (currently 2021–2026).
+          (currently 2010–2026).
         </p>
       )}
     </section>

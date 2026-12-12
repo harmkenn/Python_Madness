@@ -348,7 +348,7 @@ export function predictTournamentBracket({
   allStatsColumns,
   statsIndex,
   targetYear = 2026,
-  trainStartYear = 2021,
+  trainStartYear = 2010,
   trainEndYear = 2025,
   alpha = 10.0,
   excludeRecordCols = false,

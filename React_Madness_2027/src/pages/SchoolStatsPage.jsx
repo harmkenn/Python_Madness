@@ -6,7 +6,9 @@ import {
   toCsv,
 } from "../utils/schoolStatsParser.js";
 
-const YEARS = Array.from({ length: 20 }, (_, i) => 2027 - i); // 2027 down to 2008
+const MIN_YEAR = 2010;
+const MAX_YEAR = 2027;
+const YEARS = Array.from({ length: MAX_YEAR - MIN_YEAR + 1 }, (_, i) => MAX_YEAR - i); // 2027 down to 2010
 
 function srUrl(year, kind) {
   const slug =
@@ -94,7 +96,7 @@ export default function SchoolStatsPage() {
   }
 
   function stepYear(delta) {
-    setYear((prev) => Math.min(2027, Math.max(2008, prev + delta)));
+    setYear((prev) => Math.min(MAX_YEAR, Math.max(MIN_YEAR, prev + delta)));
   }
 
   async function handleFetch(kinds) {
@@ -470,7 +472,7 @@ export default function SchoolStatsPage() {
             <button
               type="button"
               className="btn-step"
-              disabled={year <= 2008}
+              disabled={year <= MIN_YEAR}
               onClick={() => stepYear(-1)}
               title="Previous season"
             >
@@ -490,7 +492,7 @@ export default function SchoolStatsPage() {
             <button
               type="button"
               className="btn-step"
-              disabled={year >= 2027}
+              disabled={year >= MAX_YEAR}
               onClick={() => stepYear(1)}
               title="Next season"
             >
