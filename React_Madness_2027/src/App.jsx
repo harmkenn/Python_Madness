@@ -8,6 +8,7 @@ import AllBracketsPage from "./pages/AllBracketsPage.jsx";
 import SeedHistoryPage from "./pages/SeedHistoryPage.jsx";
 import TeamStatsPage from "./pages/TeamStatsPage.jsx";
 import PredictBracketPage from "./pages/PredictBracketPage.jsx";
+import BracketMakerPage from "./pages/BracketMakerPage.jsx";
 import SchoolStatsPage from "./pages/SchoolStatsPage.jsx";
 
 const PAGE_MODULES = [
@@ -16,6 +17,7 @@ const PAGE_MODULES = [
   { title: "Seed History", Component: SeedHistoryPage },
   { title: "Team Stats", Component: TeamStatsPage },
   { title: "Predict Bracket", Component: PredictBracketPage },
+  { title: "Bracket Maker", Component: BracketMakerPage },
   { title: "Update Data", Component: SchoolStatsPage },
 ];
 

@@ -1,10 +1,12 @@
 /**
- * Pure-JS ML modeling engine for NCAA Tournament bracket prediction:
+ * Pure-JS ML modeling & Monte Carlo simulation engine for NCAA Tournament brackets:
  *   - Symmetric Difference Features (Stat_A - Stat_B) with 2x symmetry augmentation
  *   - Derived Scoring_Margin plus automatic Est_DRtg / Est_NetRtg fallback when DRtg is absent
  *   - StandardScaler + L2 Logistic Regression (exact Newton-Raphson / IRLS)
  *   - StandardScaler + Ridge Regression (point margin or 2-score legacy)
  *   - Ensemble blending calibrated LogReg & Ridge win probabilities
+ *   - Seeded stochastic bracket simulation (Gaussian Score Variation & Probability Sampling)
+ *   - Fast Monte Carlo multi-bracket odds & ESPN distribution engine
  */
 import { getWinner } from "./bracketData.js";
 
@@ -40,9 +42,35 @@ function sigmoid(z) {
   return e / (1 + e);
 }
 
+function logit(p) {
+  const clamped = Math.min(0.999, Math.max(0.001, p));
+  return Math.log(clamped / (1 - clamped));
+}
+
 /**
- * Solve linear system A * x = b using Gaussian elimination with partial pivoting.
+ * Fast, reproducible seeded PRNG (Mulberry32).
  */
+export function createRng(seed = 42) {
+  let a = (Number(seed) >>> 0) || 1;
+  return function next() {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Standard Normal N(0, 1) sample via Box-Muller transform.
+ */
+function sampleGaussian(rng) {
+  let u1 = rng();
+  const u2 = rng();
+  if (u1 < 1e-12) u1 = 1e-12;
+  return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+}
+
 function solveLinearSystem(A, b) {
   const n = b.length;
   const M = A.map((row, i) => [...row, b[i]]);
@@ -122,9 +150,6 @@ function standardizeMatrix(X) {
   return { meanX, stdX, Z };
 }
 
-/**
- * Fit StandardScaler + Ridge(alpha) matching sklearn.pipeline.make_pipeline(StandardScaler(), Ridge(alpha)).
- */
 export function fitStandardizedRidge(X, y, alpha = 10.0) {
   const n = X.length;
   if (n === 0) throw new Error("Cannot fit Ridge regression on empty training data.");
@@ -156,7 +181,6 @@ export function fitStandardizedRidge(X, y, alpha = 10.0) {
 
   const coef = solveLinearSystem(A, rhs);
 
-  // Compute training residual std for converting predicted margins into probabilities
   let sqErr = 0;
   for (let i = 0; i < n; i += 1) {
     const z = Z[i];
@@ -184,19 +208,12 @@ export function fitStandardizedRidge(X, y, alpha = 10.0) {
   };
 }
 
-/**
- * Fit StandardScaler + L2 Logistic Regression (C = 1 / alpha) via Newton-Raphson / IRLS.
- * Minimizes: sum_i log(1 + exp(-y_i' (w^T z_i + b))) + 0.5 * alpha * ||w||^2
- * Matches sklearn LogisticRegression(C = 1 / alpha, penalty="l2") to < 1e-6.
- */
 export function fitStandardizedLogReg(X, y, alpha = 10.0, maxIter = 25) {
   const n = X.length;
   if (n === 0) throw new Error("Cannot fit Logistic Regression on empty training data.");
   const p = X[0].length;
   const { meanX, stdX, Z } = standardizeMatrix(X);
   const lambda = Math.max(1e-6, Number(alpha));
-
-  // Parameter vector [w_0..w_{p-1}, b] (intercept unpenalized)
   const w = new Array(p + 1).fill(0);
 
   for (let iter = 0; iter < maxIter; iter += 1) {
@@ -266,10 +283,6 @@ function toNum(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
-/**
- * Enrich a team's stats row with Scoring_Margin and derived DRtg/NetRtg fallback
- * if DRtg/NetRtg aren't present in AllSchoolStats.csv.
- */
 function getEnrichedStat(row, col) {
   if (!row) return 0;
   if (col === "Scoring_Margin") {
@@ -289,9 +302,6 @@ function getEnrichedStat(row, col) {
   return toNum(row[col]);
 }
 
-/**
- * Determine numeric stat columns from AllSchoolStats rows, plus derived metrics.
- */
 export function getStatFeatureColumns(allStatsColumns, { excludeRecordCols = false } = {}) {
   const cols = allStatsColumns.filter((col) => {
     if (NON_FEATURE_COLUMNS.has(col)) return false;
@@ -332,7 +342,6 @@ function buildSymmetricDiffVector(statCols, aStats, bStats, aSeed, bSeed) {
 }
 
 function buildTotalPointsVector(statCols, aStats, bStats) {
-  // Symmetric sum features (invariant to swapping Team A and Team B) for realistic total points
   const keys = ["Tm.", "Opp.", "Pace", "ORtg", "DRtg", "Est_DRtg", "eFG%", "Opp_eFG%", "TOV%", "Opp_TOV%"].filter(
     (k) => statCols.includes(k)
   );
@@ -340,19 +349,18 @@ function buildTotalPointsVector(statCols, aStats, bStats) {
 }
 
 /**
- * Train selected model on seasons in [trainStartYear..trainEndYear] (excluding targetYear)
- * and simulate the full 6-round bracket for targetYear.
+ * Fit the selected model once and return a reusable bundle with memoized matchup lookup.
  */
-export function predictTournamentBracket({
+export function trainBracketModel({
   games,
   allStatsColumns,
   statsIndex,
   targetYear = 2026,
-  trainStartYear = 2010,
+  trainStartYear = 2021,
   trainEndYear = 2025,
   alpha = 10.0,
   excludeRecordCols = false,
-  modelMode = "ensemble", // "ensemble" | "logreg" | "ridge_diff" | "ridge_scores"
+  modelMode = "ensemble",
 }) {
   const statCols = getStatFeatureColumns(allStatsColumns, { excludeRecordCols });
 
@@ -424,7 +432,6 @@ export function predictTournamentBracket({
       return { predF, predU, winProbF, wonF: predF >= predU };
     };
   } else {
-    // Symmetric difference features + 2x symmetry augmentation
     featureNames = [...statCols.map((c) => `Δ${c}`), "ΔSeed"];
     const XDiff = [];
     const yMargin = [];
@@ -464,7 +471,6 @@ export function predictTournamentBracket({
         ? fitStandardizedLogReg(XDiff, yWin, alpha)
         : null;
 
-    // Logistic scale factor calibrated to training margin residual std: s = std * sqrt(3) / pi
     const ridgeProbScale = ridgeMargin
       ? Math.max(5.5, (ridgeMargin.residualStd * Math.sqrt(3)) / Math.PI)
       : 7.5;
@@ -478,7 +484,6 @@ export function predictTournamentBracket({
         .map((name, idx) => ({ feature: name, marginCoef: ridgeMargin.coef[idx] }))
         .sort((a, b) => Math.abs(b.marginCoef) - Math.abs(a.marginCoef));
     } else {
-      // Ensemble combined standardized driver (average of LogReg log-odds coef + scaled Ridge margin coef)
       featureWeights = featureNames
         .map((name, idx) => ({
           feature: name,
@@ -498,8 +503,7 @@ export function predictTournamentBracket({
 
       if (modelMode === "logreg") {
         winProbF = logReg.predictProbaRow(diff);
-        const clamped = Math.min(0.995, Math.max(0.005, winProbF));
-        margin = Math.log(clamped / (1 - clamped)) * ridgeProbScale;
+        margin = logit(winProbF) * ridgeProbScale;
       } else if (modelMode === "ridge_diff") {
         margin = ridgeMargin.predictRow(diff);
         winProbF = sigmoid(margin / ridgeProbScale);
@@ -508,8 +512,7 @@ export function predictTournamentBracket({
         const mRidge = ridgeMargin.predictRow(diff);
         const pRidge = sigmoid(mRidge / ridgeProbScale);
         winProbF = 0.5 * pLog + 0.5 * pRidge;
-        const clamped = Math.min(0.995, Math.max(0.005, winProbF));
-        const mLog = Math.log(clamped / (1 - clamped)) * ridgeProbScale;
+        const mLog = logit(winProbF) * ridgeProbScale;
         margin = 0.5 * mLog + 0.5 * mRidge;
       }
 
@@ -519,7 +522,19 @@ export function predictTournamentBracket({
     };
   }
 
-  // Target tournament games (actual winners for ESPN scoring + Round 1 seedings)
+  const matchupCache = new Map();
+  function predictMatchupCached(pfTeam, puTeam, pfSeed, puSeed) {
+    const key = `${pfTeam}||${puTeam}||${pfSeed}||${puSeed}`;
+    let cached = matchupCache.get(key);
+    if (!cached) {
+      const fStats = statsIndex.get(`${targetYear}||${pfTeam}`);
+      const uStats = statsIndex.get(`${targetYear}||${puTeam}`);
+      cached = predictMatchup(fStats, uStats, pfSeed, puSeed);
+      matchupCache.set(key, cached);
+    }
+    return cached;
+  }
+
   const targetGames = games.filter((g) => g.Year === targetYear && g.Game >= 1);
   const actualByGame = new Map();
   for (const g of targetGames) {
@@ -535,48 +550,103 @@ export function predictTournamentBracket({
 
   const round1 = targetGames
     .filter((g) => g.Round === 1)
-    .sort((a, b) => a.Game - b.Game);
+    .sort((a, b) => a.Game - b.Game)
+    .map((g) => ({
+      Game: g.Game,
+      Round: 1,
+      Region: g.Region,
+      PFSeed: g.AFSeed,
+      PFTeam: g.AFTeam,
+      PUSeed: g.AUSeed,
+      PUTeam: g.AUTeam,
+    }));
 
   if (round1.length === 0) {
     throw new Error(`No Round 1 tournament games found in FUHistory.csv for ${targetYear}.`);
   }
 
-  let current = round1.map((g) => ({
-    Game: g.Game,
-    Round: 1,
-    Region: g.Region,
-    PFSeed: g.AFSeed,
-    PFTeam: g.AFTeam,
-    PUSeed: g.AUSeed,
-    PUTeam: g.AUTeam,
-  }));
+  return {
+    modelMode,
+    targetYear,
+    trainYears: Array.from(trainYearsSet).sort((a, b) => a - b),
+    trainGameCount: validTrain.length,
+    effectiveTrainRows,
+    featureCount: featureNames.length,
+    alpha: Number(alpha),
+    featureWeights,
+    round1,
+    actualByGame,
+    actualChampion: actualByGame.get(63)?.winner || null,
+    predictMatchupCached,
+  };
+}
 
+/**
+ * Simulate one full 6-round bracket from a trained model bundle.
+ */
+export function simulateBracketFromModel(
+  trained,
+  {
+    variationMode = "none", // "none" | "score" | "prob"
+    scoreSigma = 5.0,
+    chaos = 1.0,
+    progressive = false,
+    seed = 42,
+  } = {}
+) {
+  const rng = createRng(seed);
+  let current = trained.round1;
   const bracket = [];
   const roundSummary = {};
+  let upsetFlips = 0;
 
   for (let roundNo = 1; roundNo <= 6; roundNo += 1) {
     if (current.length === 0) break;
-    current.sort((a, b) => a.Game - b.Game);
 
     const winners = [];
     let roundCorrect = 0;
     let roundPoints = 0;
 
     for (const matchup of current) {
-      const fStats = statsIndex.get(`${targetYear}||${matchup.PFTeam}`);
-      const uStats = statsIndex.get(`${targetYear}||${matchup.PUTeam}`);
-      const { predF, predU, winProbF, wonF } = predictMatchup(
-        fStats,
-        uStats,
+      const base = trained.predictMatchupCached(
+        matchup.PFTeam,
+        matchup.PUTeam,
         matchup.PFSeed,
         matchup.PUSeed
       );
 
+      const modelWinner = base.wonF ? matchup.PFTeam : matchup.PUTeam;
+      let simF = base.predF;
+      let simU = base.predU;
+      let wonF = base.wonF;
+      let effectiveProbF = base.winProbF;
+
+      if (variationMode === "score" && scoreSigma > 0) {
+        const sigmaRound = progressive ? scoreSigma + (roundNo - 1) * 1.5 : scoreSigma;
+        simF = base.predF + sampleGaussian(rng) * sigmaRound;
+        simU = base.predU + sampleGaussian(rng) * sigmaRound;
+        wonF = Math.abs(simF - simU) < 1e-9 ? base.wonF : simF > simU;
+      } else if (variationMode === "prob" && chaos > 0) {
+        const temp = progressive ? chaos * (1 + 0.12 * (roundNo - 1)) : chaos;
+        effectiveProbF = sigmoid(logit(base.winProbF) / temp);
+        wonF = rng() < effectiveProbF;
+
+        const total = base.predF + base.predU + sampleGaussian(rng) * 5.0;
+        const baseMargin = base.predF - base.predU;
+        let simMargin = baseMargin + sampleGaussian(rng) * (6.0 * temp);
+        if (wonF && simMargin < 1) simMargin = 1 + Math.abs(sampleGaussian(rng)) * 4.0;
+        if (!wonF && simMargin > -1) simMargin = -(1 + Math.abs(sampleGaussian(rng)) * 4.0);
+        simF = (total + simMargin) / 2;
+        simU = (total - simMargin) / 2;
+      }
+
       const pwTeam = wonF ? matchup.PFTeam : matchup.PUTeam;
       const pwSeed = wonF ? matchup.PFSeed : matchup.PUSeed;
-      const winProb = wonF ? winProbF : 1 - winProbF;
+      const winProb = wonF ? effectiveProbF : 1 - effectiveProbF;
+      const flipped = pwTeam !== modelWinner;
+      if (flipped) upsetFlips += 1;
 
-      const actual = actualByGame.get(matchup.Game);
+      const actual = trained.actualByGame.get(matchup.Game);
       const actualWinner = actual?.winner || null;
       const correct = Boolean(actualWinner) && actualWinner === pwTeam;
       const espnPoints = correct ? 10 * 2 ** (roundNo - 1) : 0;
@@ -585,19 +655,23 @@ export function predictTournamentBracket({
       roundPoints += espnPoints;
 
       bracket.push({
-        Year: targetYear,
+        Year: trained.targetYear,
         Round: roundNo,
         Region: matchup.Region,
         Game: matchup.Game,
         PFSeed: matchup.PFSeed,
         PFTeam: matchup.PFTeam,
-        PFScore: Math.round(predF * 10) / 10,
+        PFScore: Math.round(simF * 10) / 10,
+        BasePFScore: Math.round(base.predF * 10) / 10,
         PUSeed: matchup.PUSeed,
         PUTeam: matchup.PUTeam,
-        PUScore: Math.round(predU * 10) / 10,
+        PUScore: Math.round(simU * 10) / 10,
+        BasePUScore: Math.round(base.predU * 10) / 10,
         PWTeam: pwTeam,
         PWSeed: pwSeed,
-        WinProb: Math.round(winProb * 1000) / 10, // e.g., 74.3 (%)
+        ModelWinner: modelWinner,
+        Flipped: flipped,
+        WinProb: Math.round(winProb * 1000) / 10,
         ActualWinner: actualWinner,
         ActualMatchup: actual
           ? `${actual.afTeam} ${actual.afScore} - ${actual.auScore} ${actual.auTeam}`
@@ -639,23 +713,142 @@ export function predictTournamentBracket({
   const totalEspn = bracket.reduce((sum, g) => sum + g.ESPN_Score, 0);
   const totalCorrect = bracket.filter((g) => g.Correct).length;
   const finalGame = bracket.find((g) => g.Round === 6);
-  const actualChamp = actualByGame.get(63)?.winner || null;
 
   return {
-    modelMode,
-    targetYear,
-    trainYears: Array.from(trainYearsSet).sort((a, b) => a - b),
-    trainGameCount: validTrain.length,
-    effectiveTrainRows,
-    featureCount: featureNames.length,
-    alpha: Number(alpha),
+    modelMode: trained.modelMode,
+    targetYear: trained.targetYear,
+    trainYears: trained.trainYears,
+    trainGameCount: trained.trainGameCount,
+    effectiveTrainRows: trained.effectiveTrainRows,
+    featureCount: trained.featureCount,
+    alpha: trained.alpha,
+    seed,
+    variationMode,
+    upsetFlips,
     totalEspn,
     totalCorrect,
     totalGames: bracket.length,
     predictedChampion: finalGame ? { team: finalGame.PWTeam, seed: finalGame.PWSeed } : null,
-    actualChampion: actualChamp,
+    actualChampion: trained.actualChampion,
     roundSummary,
     bracket,
-    featureWeights,
+    featureWeights: trained.featureWeights,
   };
+}
+
+/**
+ * Run N Monte Carlo bracket simulations and aggregate team advancement odds + ESPN score distribution.
+ */
+export function runMonteCarloSimulations(
+  trained,
+  {
+    runs = 500,
+    variationMode = "score",
+    scoreSigma = 5.0,
+    chaos = 1.0,
+    progressive = false,
+    baseSeed = 1000,
+  } = {}
+) {
+  const n = Math.max(10, Math.min(2000, Number(runs) || 500));
+  const teamStats = new Map();
+
+  function touchTeam(team, seed) {
+    let entry = teamStats.get(team);
+    if (!entry) {
+      entry = { team, seed, s16: 0, e8: 0, f4: 0, final: 0, champ: 0 };
+      teamStats.set(team, entry);
+    }
+    return entry;
+  }
+
+  for (const g of trained.round1) {
+    touchTeam(g.PFTeam, g.PFSeed);
+    touchTeam(g.PUTeam, g.PUSeed);
+  }
+
+  const scores = [];
+  let totalFlips = 0;
+  let best = { espn: -1, seed: baseSeed, champion: null };
+  let worst = { espn: Infinity, seed: baseSeed, champion: null };
+
+  for (let i = 0; i < n; i += 1) {
+    const simSeed = baseSeed + i;
+    const sim = simulateBracketFromModel(trained, {
+      variationMode,
+      scoreSigma,
+      chaos,
+      progressive,
+      seed: simSeed,
+    });
+    scores.push(sim.totalEspn);
+    totalFlips += sim.upsetFlips;
+
+    if (sim.totalEspn > best.espn) {
+      best = { espn: sim.totalEspn, seed: simSeed, champion: sim.predictedChampion };
+    }
+    if (sim.totalEspn < worst.espn) {
+      worst = { espn: sim.totalEspn, seed: simSeed, champion: sim.predictedChampion };
+    }
+
+    for (const g of sim.bracket) {
+      if (g.Round === 2) {
+        touchTeam(g.PWTeam, g.PWSeed).s16 += 1;
+      } else if (g.Round === 3) {
+        touchTeam(g.PWTeam, g.PWSeed).e8 += 1;
+      } else if (g.Round === 4) {
+        touchTeam(g.PWTeam, g.PWSeed).f4 += 1;
+      } else if (g.Round === 5) {
+        touchTeam(g.PWTeam, g.PWSeed).final += 1;
+      } else if (g.Round === 6) {
+        touchTeam(g.PWTeam, g.PWSeed).champ += 1;
+      }
+    }
+  }
+
+  const sortedScores = [...scores].sort((a, b) => a - b);
+  const avgEspn = scores.reduce((a, b) => a + b, 0) / n;
+  const medianEspn = sortedScores[Math.floor(n / 2)];
+  const p90Espn = sortedScores[Math.floor(n * 0.9)];
+
+  const teamOdds = Array.from(teamStats.values())
+    .map((t) => ({
+      ...t,
+      s16Pct: (t.s16 / n) * 100,
+      e8Pct: (t.e8 / n) * 100,
+      f4Pct: (t.f4 / n) * 100,
+      finalPct: (t.final / n) * 100,
+      champPct: (t.champ / n) * 100,
+    }))
+    .filter((t) => t.s16 > 0)
+    .sort(
+      (a, b) =>
+        b.champ - a.champ ||
+        b.final - a.final ||
+        b.f4 - a.f4 ||
+        b.e8 - a.e8 ||
+        b.s16 - a.s16
+    );
+
+  const uniqueChampions = teamOdds.filter((t) => t.champ > 0).length;
+
+  return {
+    runs: n,
+    avgEspn: Math.round(avgEspn),
+    medianEspn,
+    p90Espn,
+    best,
+    worst,
+    avgFlips: Math.round((totalFlips / n) * 10) / 10,
+    uniqueChampions,
+    teamOdds,
+  };
+}
+
+/**
+ * Convenience wrapper for deterministic prediction (used by PredictBracketPage).
+ */
+export function predictTournamentBracket(params) {
+  const trained = trainBracketModel(params);
+  return simulateBracketFromModel(trained, { variationMode: "none" });
 }
